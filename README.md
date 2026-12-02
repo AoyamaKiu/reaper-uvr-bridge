@@ -52,13 +52,14 @@
   │
   ▼
 REAPER 选中音频 Item
-  └─> 复制到临时静音轨并执行 Glue（动作 40362）烘焙效果，随后删除临时轨
+  ├─> 默认粘合模式：复制至临时静音轨并执行 Glue（动作 40362）烘焙效果，随后删临时轨
+  └─> 直读源文件模式：按唯一源文件路径去重分组，跳过 Glue 直接提交源文件
         └─> 读取 %LOCALAPPDATA%\reaper_uvr_bridge\server.json 获取服务端口
               └─> 通过 curl.exe --noproxy "*" 调用本地 HTTP 接口（allow_download=false）
                     ├─> 快捷键脚本：读取 GET /config 并调用 POST /separate
                     └─> GFX / ReaImGui 面板：POST /separate/async 入队 + 轮询 GET /jobs/{job_id}
-                          └─> server.py 校验本地模型后推理并输出至 <工程媒体目录>\UVR_Processed
-                                └─> Lua 在原轨下方新建轨道插入结果，随后清理临时文件
+                          └─> server.py 校验本地模型（按需 ffmpeg 解封装并命中工程内缓存）
+                                └─> Lua 在原轨下方新建轨道插入（或无损克隆原片段属性），随后清理临时文件
 ```
 
 ## 安装部署
@@ -163,6 +164,8 @@ local CONFIG = {
     mute_original        = nil,             -- 非 nil 时覆盖静音开关（true / false）
     output_subdir        = "UVR_Processed", -- 工程媒体目录下的输出子目录
     timeout_ms           = 600000,          -- 单次推理超时上限（毫秒）
+    no_glue_source_mode  = false,           -- true=不使用粘合，直读源文件去重降噪并克隆原 Item 属性
+    force_rerun          = false,           -- 仅直读模式生效：true=忽略工程内已有缓存强制重跑
 }
 ```
 
@@ -197,6 +200,33 @@ local CONFIG = {
 
 建轨、插入采样及静音原 Item 均纳入单个撤销块。浅色面板块名为 `UVR Separate (GFX)`，停靠面板为 `UVR Separate (Panel)`，快捷键脚本为 `UVR Separate (Insert on New Track)`。在 REAPER 按 `Ctrl+Z` 即可一键撤销。
 
+## 直读源文件与工程内缓存
+
+针对同一原始素材被多次切片的场景，工具提供直读源文件去重模式与工程内缓存机制。
+
+### 适用场景
+
+制作音 MAD 或人声切片时，大量 Item 常共用同一原始媒体文件。在图形面板勾选「不使用粘合（直接处理源文件，保留原片段属性）」（或将 `REAPER_UVR_Separate.lua` 的 `no_glue_source_mode` 设为 `true`），即可跳过 Glue 烘焙并按唯一源文件去重推理。
+
+直读模式避免同一素材重复降噪，并防止原片段的音高与变速烘焙后造成分离质量劣化。
+
+### 无损属性克隆
+
+直读模式下，脚本在原轨紧下方新建 UVR 轨道后，通过 `Item State Chunk` 无损克隆原片段属性：
+
+- **完整保留属性**：位置、长度、源内偏移（`D_STARTOFFS`）、音高、播放速率、拉伸标记、淡入淡出、反转、裁剪、Take FX 与包络。
+- **激活 Take 裁切**：新片段仅保留当前激活 Take（执行动作 `40131`）并替换媒体源，原轨道与原 Item 保持完全不动。
+
+### 视频容器兼容
+
+对于 `.mp4`、`.mkv`、`.mov`、`.m4a` 等非 `soundfile` 原生支持格式，服务端自动调用本机 `ffmpeg` 提取首条音轨。临时提取文件存放在工程输出目录下，不占用系统盘 `%TEMP%`，推理完成后立即清理。
+
+### 缓存索引与自愈
+
+- **工程内自包含存储**：分离结果存放在 `<工程媒体目录>\UVR_Processed\source_cache\<12位哈希>\`，并在 `UVR_Processed\.uvr_cache.json` 记录正斜杠相对路径索引。
+- **零双倍拷贝与防冲突**：缓存键结合完整源路径、模型、目标音轨与输出格式计算，避免同名异目录文件冲突，工程整体移动后仍可按相对路径解析。
+- **自动失效与强制重跑**：服务端实时校验源文件大小与修改时间戳（`size` 与 `mtime_ns`），源文件变更或产物缺失时自动失效重跑；勾选「忽略已有缓存，强制重新推理」（或设置 `force_rerun = true`）可主动跳过命中缓存。
+
 ## 配置文件说明
 
 首次启动 `server.py` 时，若缺少 `config.json`，程序自动从 `config.example.json` 生成配置。
@@ -226,7 +256,7 @@ local CONFIG = {
 | :--- | :--- | :--- | :--- |
 | `status` | string | 是 | 健康状态，正常返回 `ok` |
 | `service` | string | 是 | 固定服务标识 `reaper-uvr-bridge` |
-| `api_version` | string | 是 | 接口协议版本，当前为 `2.2`（客户端兼容 `>= 2.1`） |
+| `api_version` | string | 是 | 接口协议版本，当前为 `2.3`（客户端兼容 `>= 2.1`） |
 | `loaded_model` | string | 是 | 当前驻留显存的模型文件名，未加载为 `""` |
 | `default_model` | string | 是 | 当前配置的默认模型文件名 |
 | `port` | integer | 是 | 服务实际监听端口 |
@@ -242,7 +272,7 @@ local CONFIG = {
 | 参数名 | 类型 | 必填 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `status` | string | 是 | 执行状态，固定返回 `ok` |
-| `api_version` | string | 是 | 接口协议版本 `2.2` |
+| `api_version` | string | 是 | 接口协议版本 `2.3` |
 | `config` | object | 是 | 当前生效配置对象（含解析后的 `resolved_model_file_dir`） |
 | `model_count` | integer | 是 | 当前模型目录扫描到的模型总数 |
 
@@ -329,6 +359,8 @@ local CONFIG = {
 | `model_name` | string | 否 | 指定模型文件名；缺省时回退 `default_model` |
 | `single_stem` | string | 否 | 指定单音轨名；为空或 `null` 时输出全部音轨 |
 | `allow_download` | boolean | 否 | 是否允许分离中途自动下载缺失模型，默认 `false`（未下载时立即返回 HTTP 404 防阻塞） |
+| `use_cache` | boolean | 否 | 是否启用工程内源文件去重缓存，默认 `false` |
+| `force_rerun` | boolean | 否 | 启用缓存时是否忽略已有缓存强制重新推理，默认 `false` |
 
 - **响应字段**（HTTP 200）：
 
@@ -337,11 +369,12 @@ local CONFIG = {
 | `status` | string | 是 | 执行状态，固定返回 `ok` |
 | `model_name` | string | 是 | 本次推理使用的模型文件名 |
 | `output_files` | array[string] | 是 | 输出音频绝对路径列表 |
+| `cache_hit` | boolean | 是 | 本次请求是否命中工程内缓存 |
 
 ### 异步音频分离
 
 - **接口路径**：`POST /separate/async`
-- **请求参数**：与 `POST /separate` 一致（含 `allow_download` 字段，默认 `false`）。先同步校验路径与本地模型存在性，随后提交后台队列。
+- **请求参数**：与 `POST /separate` 一致（含 `allow_download`、`use_cache` 与 `force_rerun`，均默认 `false`）。先同步校验路径与本地模型存在性，随后提交后台队列。
 - **响应字段**（HTTP 200）：
 
 | 参数名 | 类型 | 必填 | 说明 |
@@ -362,6 +395,7 @@ local CONFIG = {
 | `model_name` | string | 是 | 任务使用的模型文件名 |
 | `elapsed_sec` | number | 是 | 当前或总推理耗时（单位秒） |
 | `output_files` | array[string] | 是 | 输出音频绝对路径列表 |
+| `cache_hit` | boolean | 是 | 本次任务是否命中工程内缓存 |
 | `error` | string | 是 | 失败错误信息；成功或进行中为 `""` |
 
 ## 打包与分发

@@ -669,14 +669,83 @@ function M.restore_selection_state(state)
     end
 end
 
+function M.file_exists(path)
+    if type(path) ~= "string" or path == "" then
+        return false
+    end
+    local f = io.open(path, "rb")
+    if not f then return false end
+    f:close()
+    return true
+end
+
+function M.resolve_take_source_file(take)
+    if not take then return nil, false end
+    local src = R.GetMediaItemTake_Source(take)
+    if not src then return nil, false end
+
+    local st1 = R.GetMediaSourceType(src, "")
+    local is_section = (st1 == "SECTION")
+    local cur = src
+    local file_path = ""
+
+    for _ = 1, 8 do
+        local p = R.GetMediaSourceFileName(cur, "")
+        if p and p ~= "" then
+            file_path = p
+            break
+        end
+        local parent = R.GetMediaSourceParent(cur)
+        if not parent or parent == cur then
+            break
+        end
+        cur = parent
+        is_section = true
+    end
+
+    if file_path ~= "" then
+        return file_path, is_section
+    end
+    return nil, is_section
+end
+
 function M.get_active_source_path(item)
     local take = R.GetActiveTake(item)
     if not take then return nil end
-    local src = R.GetMediaItemTake_Source(take)
-    if not src then return nil end
-    local path = R.GetMediaSourceFileName(src, "")
-    if path and path ~= "" then return path end
-    return nil
+    local file_path = M.resolve_take_source_file(take)
+    return file_path
+end
+
+function M.get_selection_audio_stats()
+    local stats = {
+        audio_count = 0,
+        midi_count = 0,
+        total_dur = 0.0,
+        unique_source_count = 0,
+        missing_source_count = 0,
+    }
+    local seen_keys = {}
+    for i = 0, R.CountSelectedMediaItems(0) - 1 do
+        local item = R.GetSelectedMediaItem(0, i)
+        local take = item and R.GetActiveTake(item)
+        if take and R.TakeIsMIDI(take) then
+            stats.midi_count = stats.midi_count + 1
+        elseif item and take then
+            stats.audio_count = stats.audio_count + 1
+            stats.total_dur = stats.total_dur + (R.GetMediaItemInfo_Value(item, "D_LENGTH") or 0)
+            local src_path = M.get_active_source_path(item)
+            if src_path and src_path ~= "" and M.file_exists(src_path) then
+                local key = M.norm_path(src_path):lower()
+                if not seen_keys[key] then
+                    seen_keys[key] = true
+                    stats.unique_source_count = stats.unique_source_count + 1
+                end
+            else
+                stats.missing_source_count = stats.missing_source_count + 1
+            end
+        end
+    end
+    return stats
 end
 
 function M.collect_selected_audio_targets()
@@ -704,6 +773,200 @@ function M.collect_selected_audio_targets()
         end
     end
     return targets, skipped_midi
+end
+
+function M.group_targets_by_source(targets)
+    local groups = {}
+    local group_by_key = {}
+
+    for i, t in ipairs(targets or {}) do
+        local tr_name = t.tr_name or ""
+        local tr_num = t.tr_num or 0
+
+        if not t.orig_src or t.orig_src == "" or not M.file_exists(t.orig_src) then
+            return nil, string.format(
+                "第 %d 个目标 Item 无法处理：轨道 [%s] 第 %s 轨上的 Item 源文件缺失或离线（路径：%s）。\n请恢复该源文件后再运行。",
+                i, tr_name ~= "" and tr_name or string.format("Track %d", tr_num),
+                tostring(tr_num), tostring(t.orig_src or "（空）")
+            )
+        end
+        if not R.ValidatePtr(t.item, "MediaItem*") then
+            return nil, string.format(
+                "第 %d 个目标 Item 指针失效（轨道 [%s]），请重新选择后再运行。",
+                i, tr_name
+            )
+        end
+
+        local ok_chunk, chunk = R.GetItemStateChunk(t.item, "", false)
+        if not ok_chunk or not chunk or chunk == "" then
+            return nil, string.format(
+                "第 %d 个目标 Item 无法读取状态块 (GetItemStateChunk 失败，轨道 [%s])。",
+                i, tr_name
+            )
+        end
+
+        local active_take = R.GetActiveTake(t.item)
+        local snap = {
+            item             = t.item,
+            track            = t.track,
+            tr_name          = tr_name,
+            tr_num           = tr_num,
+            pos              = t.pos,
+            len              = t.len,
+            orig_src         = t.orig_src,
+            chunk            = chunk,
+            orig_startoffs   = active_take and R.GetMediaItemTakeInfo_Value(active_take, "D_STARTOFFS") or nil,
+            orig_playrate    = active_take and R.GetMediaItemTakeInfo_Value(active_take, "D_PLAYRATE") or nil,
+            orig_pitch       = active_take and R.GetMediaItemTakeInfo_Value(active_take, "D_PITCH") or nil,
+            orig_ppitch      = active_take and R.GetMediaItemTakeInfo_Value(active_take, "B_PPITCH") or nil,
+            orig_take_vol    = active_take and R.GetMediaItemTakeInfo_Value(active_take, "D_VOL") or nil,
+            orig_take_pan    = active_take and R.GetMediaItemTakeInfo_Value(active_take, "D_PAN") or nil,
+        }
+
+        local key = M.norm_path(t.orig_src):lower()
+        local grp = group_by_key[key]
+        if not grp then
+            grp = {
+                source_key   = key,
+                source_path  = t.orig_src,
+                items        = {},
+                job_id       = nil,
+                output_files = nil,
+                cache_hit    = false,
+            }
+            group_by_key[key] = grp
+            groups[#groups + 1] = grp
+        end
+        grp.items[#grp.items + 1] = snap
+    end
+
+    return groups, nil
+end
+
+function M.clone_item_with_new_source(dest_tr, target, out_path)
+    local new_item = R.AddMediaItemToTrack(dest_tr)
+    if not new_item then
+        error("在目标轨道创建克隆 Item 失败")
+    end
+    if not R.SetItemStateChunk(new_item, target.chunk, false) then
+        error("克隆原 Item 状态块失败 (SetItemStateChunk)")
+    end
+
+    R.SetMediaItemInfo_Value(new_item, "C_LOCK", 0)
+    R.SetMediaItemInfo_Value(new_item, "B_MUTE", 0)
+
+    -- 仅保留当前激活 Take（Crop to active take in items）
+    if R.CountTakes(new_item) > 1 then
+        R.SelectAllMediaItems(0, false)
+        R.SetMediaItemSelected(new_item, true)
+        R.Main_OnCommand(40131, 0)
+    end
+
+    local new_take = R.GetActiveTake(new_item)
+    if not new_take then
+        error("克隆 Item 后未找到激活 Take")
+    end
+    local cur_src = R.GetMediaItemTake_Source(new_take)
+    local st1, _ = cur_src and R.GetMediaSourceType(cur_src, "") or nil
+    local stype = (st1 and st1 ~= "") and st1 or ""
+
+    local replaced = false
+
+    if stype == "SECTION" then
+        -- 分支 A：SECTION 源（反转 / Section 裁剪），按 REAPER RPP 块语法替换嵌套内层 <SOURCE ...> 块
+        local ext = (out_path:match("%.([%w]+)$") or ""):lower()
+        local src_type_map = {
+            wav  = "WAVE",
+            flac = "FLAC",
+            mp3  = "MP3",
+            ogg  = "VORBIS",
+        }
+        local src_type = src_type_map[ext] or "WAVE"
+
+        local ok_chunk, cropped_chunk = R.GetItemStateChunk(new_item, "", false)
+        if ok_chunk and cropped_chunk and cropped_chunk ~= "" then
+            local sec_pos = cropped_chunk:find("<SOURCE SECTION", 1, true)
+            if sec_pos then
+                local inner_start = cropped_chunk:find("<SOURCE ", sec_pos + #"<SOURCE SECTION", true)
+                if inner_start then
+                    -- 从 inner_start 起逐行匹配嵌套块深度，直到闭合该内层 <SOURCE ...> 的单独 '>' 行
+                    local depth = 0
+                    local pos = inner_start
+                    local inner_end = nil
+                    local chunk_len = #cropped_chunk
+                    while pos <= chunk_len do
+                        local nl = cropped_chunk:find("\n", pos, true)
+                        local line_end = nl or chunk_len
+                        local line = cropped_chunk:sub(pos, line_end):gsub("\r?\n$", "")
+                        local trimmed = line:match("^%s*(.-)%s*$")
+                        if trimmed:sub(1, 1) == "<" then
+                            depth = depth + 1
+                        elseif trimmed == ">" then
+                            depth = depth - 1
+                            if depth == 0 then
+                                inner_end = line_end
+                                break
+                            end
+                        end
+                        if not nl then break end
+                        pos = nl + 1
+                    end
+
+                    if inner_end then
+                        local new_block = string.format('<SOURCE %s\nFILE "%s"\n>\n', src_type, out_path)
+                        local patched_chunk = cropped_chunk:sub(1, inner_start - 1)
+                            .. new_block
+                            .. cropped_chunk:sub(inner_end + 1)
+                        if R.SetItemStateChunk(new_item, patched_chunk, false) then
+                            replaced = true
+                            -- SetItemStateChunk 会重建 Take 指针，必须重新获取
+                            new_take = R.GetActiveTake(new_item)
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if not replaced then
+        -- 分支 B：普通音频/视频源，或分支 A 回退
+        local new_src = R.PCM_Source_CreateFromFile(out_path)
+        if not new_src then
+            error("无法加载分离输出音频文件: " .. tostring(out_path))
+        end
+        if not R.SetMediaItemTake_Source(new_take, new_src) then
+            if R.PCM_Source_Destroy then
+                R.PCM_Source_Destroy(new_src)
+            end
+            error("绑定输出音频源到 Take 失败: " .. tostring(out_path))
+        end
+
+        -- 双保险回写 Take 快照属性（防止视频换音频等场景重置参数）
+        if target.orig_startoffs ~= nil then
+            R.SetMediaItemTakeInfo_Value(new_take, "D_STARTOFFS", target.orig_startoffs)
+        end
+        if target.orig_playrate ~= nil then
+            R.SetMediaItemTakeInfo_Value(new_take, "D_PLAYRATE", target.orig_playrate)
+        end
+        if target.orig_pitch ~= nil then
+            R.SetMediaItemTakeInfo_Value(new_take, "D_PITCH", target.orig_pitch)
+        end
+        if target.orig_ppitch ~= nil then
+            R.SetMediaItemTakeInfo_Value(new_take, "B_PPITCH", target.orig_ppitch)
+        end
+        if target.orig_take_vol ~= nil then
+            R.SetMediaItemTakeInfo_Value(new_take, "D_VOL", target.orig_take_vol)
+        end
+        if target.orig_take_pan ~= nil then
+            R.SetMediaItemTakeInfo_Value(new_take, "D_PAN", target.orig_take_pan)
+        end
+    end
+
+    if new_take then
+        R.GetSetMediaItemTakeInfo_String(new_take, "P_NAME", M.basename(out_path), true)
+    end
+    R.UpdateItemInProject(new_item)
+    return new_item
 end
 
 function M.extract_item_via_glue(orig_item, tmp_track_holder)

@@ -1,10 +1,11 @@
-"""REAPER-UVR5 Bridge local inference server (v2.2).
+"""REAPER-UVR5 Bridge local inference server (v2.3).
 
 Provides HTTP endpoints (/health, /config, /models, /presets, /unload, /separate,
 /separate/async, /jobs/{job_id}) for REAPER Lua scripts and UVR_Config_Tool,
 featuring duplicate-instance detection, exclusive-bind port fallback on Windows,
 atomic status/config/preset persistence, local-only separation guardrail,
-UVR5 subdirectory model reuse, and 8GB VRAM protection.
+UVR5 subdirectory model reuse, 8GB VRAM protection, and an in-project
+SourceCacheStore for source-file dedup caching (no glue files, zero C: usage).
 """
 
 from __future__ import annotations
@@ -21,7 +22,9 @@ import json
 import logging
 import os
 from pathlib import Path
+import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -51,7 +54,7 @@ except ImportError:
 
 
 SERVICE_NAME = "reaper-uvr-bridge"
-API_VERSION = "2.2"
+API_VERSION = "2.3"
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 CONFIG_EXAMPLE_PATH = BASE_DIR / "config.example.json"
@@ -972,17 +975,38 @@ class ModelManager:
         single_stem: Optional[str],
         allow_download: bool = False,
     ) -> tuple[str, list[str]]:
-        """Serialize model loading and audio separation across requests."""
-        stem_arg = single_stem.strip() if single_stem and single_stem.strip() else None
+        """Serialize model loading and audio separation across requests.
 
-        with self._lock:
-            resolved_name = self._ensure_loaded_locked(
-                model_name,
-                output_dir,
-                stem_arg,
-                allow_download=allow_download,
-            )
-            raw_outputs = self._separator.separate(input_path)
+        For video or container formats not supported directly by libsndfile (e.g. .mp4/.mkv/.m4a),
+        extracts the first audio stream to a temporary WAV inside ``output_dir`` via ffmpeg so
+        C: drive %TEMP% is never consumed, while keeping the original filename stem.
+        """
+        stem_arg = single_stem.strip() if single_stem and single_stem.strip() else None
+        needs_ffmpeg = Path(input_path).suffix.lower() not in DIRECT_SOUNDFILE_EXTS
+
+        tmp_ctx: Optional[tempfile.TemporaryDirectory[str]] = None
+        effective_input = input_path
+        try:
+            if needs_ffmpeg:
+                os.makedirs(output_dir, exist_ok=True)
+                tmp_ctx = tempfile.TemporaryDirectory(prefix="_uvr_ffmpeg_", dir=output_dir)
+                logger.info("检测到非 soundfile 原生格式，正在通过 ffmpeg 提取音轨: %s", input_path)
+                effective_input = _extract_audio_to_wav_via_ffmpeg(input_path, tmp_ctx.name)
+
+            with self._lock:
+                resolved_name = self._ensure_loaded_locked(
+                    model_name,
+                    output_dir,
+                    stem_arg,
+                    allow_download=allow_download,
+                )
+                raw_outputs = self._separator.separate(effective_input)
+        finally:
+            if tmp_ctx is not None:
+                try:
+                    tmp_ctx.cleanup()
+                except OSError as exc:
+                    logger.warning("清理临时 ffmpeg 提取目录失败: %s", exc)
 
         if isinstance(raw_outputs, (str, os.PathLike)):
             raw_list = [os.fspath(raw_outputs)]
@@ -1002,6 +1026,325 @@ class ModelManager:
         return resolved_name, abs_outputs
 
 
+DIRECT_SOUNDFILE_EXTS = {".wav", ".flac", ".ogg", ".aiff", ".aif"}
+
+
+def _extract_audio_to_wav_via_ffmpeg(input_path: str, work_dir: str) -> str:
+    """Extract first audio stream from video/container formats (e.g. .mp4/.mkv/.m4a) to a temp WAV.
+
+    Uses ``work_dir`` (the project's output directory) instead of system %TEMP% so large videos
+    never fill up C: drive, and preserves the original filename stem for readable UVR outputs.
+    """
+    ffmpeg_bin = shutil.which("ffmpeg")
+    ext = Path(input_path).suffix.lower() or "(无后缀)"
+    if not ffmpeg_bin:
+        raise RuntimeError(
+            f"当前源文件格式 {ext} 无法由 soundfile 直接解码，且系统未检测到 ffmpeg。"
+            "请先安装 ffmpeg 并加入系统 PATH，或切换回粘合（Glue）模式处理。"
+        )
+
+    out_wav = os.path.join(work_dir, f"{Path(input_path).stem}.wav")
+    cmd = [
+        ffmpeg_bin,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        input_path,
+        "-vn",
+        "-map",
+        "0:a:0",
+        "-c:a",
+        "pcm_s24le",
+        out_wav,
+    ]
+    creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW") else 0
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=creationflags,
+        check=False,
+    )
+    if proc.returncode != 0 or not os.path.isfile(out_wav) or os.path.getsize(out_wav) == 0:
+        err_detail = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(
+            f"使用 ffmpeg 提取媒体音轨失败 ({ext}): {err_detail or f'退出码 {proc.returncode}'}"
+        )
+    return out_wav
+
+
+# Per-output_dir shared locks so concurrent SourceCacheStore instances targeting
+# the same directory (sync endpoint, async job worker) actually exclude each other.
+_SOURCE_CACHE_LOCKS_GUARD = threading.Lock()
+_SOURCE_CACHE_LOCKS: dict[str, threading.Lock] = {}
+
+
+class SourceCacheStore:
+    """In-project source-file dedup cache (index + per-bucket output directories).
+
+    All cached artifacts live under <output_dir>/source_cache/<bucket_id>/ so the
+    project directory stays self-contained: zero C: usage, zero double copies.
+    The JSON index stores forward-slash relative paths for project portability.
+    """
+
+    INDEX_VERSION = 1
+
+    def __init__(self, output_dir: str) -> None:
+        self.output_dir = os.path.normpath(os.path.abspath(output_dir))
+        self.index_path = Path(self.output_dir) / ".uvr_cache.json"
+        self.cache_root = os.path.join(self.output_dir, "source_cache")
+        dir_key = os.path.normcase(self.output_dir)
+        with _SOURCE_CACHE_LOCKS_GUARD:
+            shared_lock = _SOURCE_CACHE_LOCKS.get(dir_key)
+            if shared_lock is None:
+                shared_lock = threading.Lock()
+                _SOURCE_CACHE_LOCKS[dir_key] = shared_lock
+        self._lock = shared_lock
+
+    @staticmethod
+    def compute_cache_key(
+        input_path: str,
+        resolved_model: str,
+        single_stem: Optional[str],
+        output_format: str,
+    ) -> str:
+        """Derive a stable 16-hex cache key from source identity + inference params."""
+        norm_src = os.path.normcase(os.path.normpath(os.path.abspath(input_path)))
+        model_key = resolved_model.strip().lower()
+        stem_key = (single_stem or "").strip().lower()
+        fmt_key = (output_format or "WAV").strip().upper()
+        return hashlib.sha256(
+            f"{norm_src}|{model_key}|{stem_key}|{fmt_key}".encode("utf-8")
+        ).hexdigest()[:16]
+
+    def _load_entries_locked(self) -> dict[str, Any]:
+        """Read and validate index entries; return {} on missing/corrupt index."""
+        if not self.index_path.is_file():
+            return {}
+        try:
+            raw = json.loads(self.index_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            logger.warning("读取缓存索引 %s 失败 (%s)，按无缓存处理。", self.index_path, exc)
+            return {}
+        if not isinstance(raw, dict) or raw.get("version") != self.INDEX_VERSION:
+            return {}
+        entries = raw.get("entries")
+        if not isinstance(entries, dict):
+            return {}
+        return entries
+
+    def _resolve_rel_path(self, rel_path: Any) -> Optional[str]:
+        """Resolve an indexed relative path to a normalized abs path inside output_dir."""
+        if not isinstance(rel_path, str):
+            return None
+        rel_norm = rel_path.replace("\\", "/").strip()
+        if not rel_norm or rel_norm.startswith("/"):
+            return None
+        parts = rel_norm.split("/")
+        if any(part in ("", ".", "..") for part in parts):
+            return None
+        abs_path = os.path.normpath(os.path.abspath(os.path.join(self.output_dir, rel_norm)))
+        root_norm = os.path.normcase(self.output_dir)
+        abs_norm = os.path.normcase(abs_path)
+        if abs_norm != root_norm and not abs_norm.startswith(root_norm + os.sep):
+            return None
+        return abs_path
+
+    def lookup(
+        self,
+        input_path: str,
+        resolved_model: str,
+        single_stem: Optional[str],
+        output_format: str,
+    ) -> Optional[list[str]]:
+        """Return cached absolute output paths on a valid hit; None on any miss."""
+        try:
+            abs_input = os.path.normpath(os.path.abspath(input_path))
+            st = os.stat(abs_input)
+        except OSError:
+            return None
+
+        cache_key = self.compute_cache_key(input_path, resolved_model, single_stem, output_format)
+        with self._lock:
+            entry = self._load_entries_locked().get(cache_key)
+        if not isinstance(entry, dict):
+            return None
+        if entry.get("source_size") != st.st_size or entry.get("source_mtime_ns") != st.st_mtime_ns:
+            return None
+
+        rel_files = entry.get("output_files")
+        if not isinstance(rel_files, list) or not rel_files:
+            return None
+
+        results: list[str] = []
+        for rel in rel_files:
+            abs_path = self._resolve_rel_path(rel)
+            if abs_path is None:
+                return None
+            try:
+                ost = os.stat(abs_path)
+            except OSError:
+                return None
+            if ost.st_size <= 0:
+                return None
+            results.append(abs_path)
+        return results
+
+    def _is_entry_orphan(self, entry: Any) -> bool:
+        """An entry is orphan when any (or no) referenced file survives on disk."""
+        if not isinstance(entry, dict):
+            return True
+        rel_files = entry.get("output_files")
+        if not isinstance(rel_files, list) or not rel_files:
+            return True
+        for rel in rel_files:
+            abs_path = self._resolve_rel_path(rel)
+            if abs_path is None or not os.path.isfile(abs_path):
+                return True
+        return False
+
+    def store(
+        self,
+        input_path: str,
+        resolved_model: str,
+        single_stem: Optional[str],
+        output_format: str,
+        output_files: list[str],
+    ) -> str:
+        """Persist a new cache entry, prune orphan entries, and atomically rewrite the index."""
+        try:
+            abs_input = os.path.normpath(os.path.abspath(input_path))
+            st = os.stat(abs_input)
+        except OSError as exc:
+            logger.warning("缓存写入失败（源文件不可读）: %s", exc)
+            return ""
+
+        cache_key = self.compute_cache_key(input_path, resolved_model, single_stem, output_format)
+        rel_outputs: list[str] = []
+        for abs_file in output_files:
+            try:
+                rel = os.path.relpath(os.path.normpath(os.path.abspath(abs_file)), self.output_dir)
+            except ValueError as exc:
+                logger.warning("缓存条目路径无法相对化 (%s): %s", abs_file, exc)
+                rel_outputs = []
+                break
+            rel_outputs.append(Path(rel).as_posix())
+        if not rel_outputs:
+            return cache_key
+
+        with self._lock:
+            entries = self._load_entries_locked()
+            kept: dict[str, Any] = {}
+            for key, value in entries.items():
+                if key == cache_key or not self._is_entry_orphan(value):
+                    kept[key] = value
+            kept[cache_key] = {
+                "source_path": abs_input,
+                "source_size": st.st_size,
+                "source_mtime_ns": st.st_mtime_ns,
+                "model_name": resolved_model,
+                "single_stem": (single_stem or ""),
+                "output_format": (output_format or "WAV").strip().upper(),
+                "output_files": rel_outputs,
+                "updated_at": time.time(),
+            }
+            write_json_atomic(
+                self.index_path,
+                {"version": self.INDEX_VERSION, "entries": kept},
+                prefix="uvr_cache_",
+            )
+        return cache_key
+
+    def prepare_bucket_dir(
+        self,
+        input_path: str,
+        resolved_model: str,
+        single_stem: Optional[str],
+        output_format: str,
+        force_rerun: bool,
+    ) -> str:
+        """Create (and on force_rerun, clean) the per-key bucket directory for inference."""
+        cache_key = self.compute_cache_key(input_path, resolved_model, single_stem, output_format)
+        bucket_id = cache_key[:12]
+        bucket_dir = os.path.join(self.cache_root, bucket_id)
+        os.makedirs(bucket_dir, exist_ok=True)
+
+        if force_rerun:
+            with self._lock:
+                entry = self._load_entries_locked().get(cache_key)
+            if isinstance(entry, dict):
+                root_norm = os.path.normcase(os.path.normpath(os.path.abspath(bucket_dir)))
+                for rel in entry.get("output_files") or []:
+                    if not isinstance(rel, str):
+                        continue
+                    abs_file = os.path.normpath(os.path.abspath(os.path.join(self.output_dir, rel)))
+                    if os.path.normcase(abs_file).startswith(root_norm + os.sep) and os.path.isfile(abs_file):
+                        try:
+                            os.remove(abs_file)
+                        except OSError as exc:
+                            logger.warning("强制重跑清理旧缓存文件失败 (%s): %s", abs_file, exc)
+        return bucket_dir
+
+
+def run_separation_with_cache(
+    model_manager: ModelManager,
+    cache_store: Optional[SourceCacheStore],
+    input_path: str,
+    output_dir: str,
+    target_model: str,
+    single_stem: Optional[str],
+    allow_download: bool = False,
+    use_cache: bool = False,
+    force_rerun: bool = False,
+) -> tuple[str, list[str], bool]:
+    """Unified cache-aware separation used by both sync and async endpoints.
+
+    Returns (resolved_model, output_files, cache_hit). On a cache hit the
+    model_manager.separate() call is skipped entirely.
+    """
+    _, resolved_model = resolve_model_dir(model_manager.base_model_dir, target_model)
+
+    if not use_cache:
+        resolved_name, output_files = model_manager.separate(
+            input_path,
+            output_dir,
+            target_model,
+            single_stem,
+            allow_download=allow_download,
+        )
+        return resolved_name, output_files, False
+
+    store = cache_store or SourceCacheStore(output_dir)
+    fmt_key = (model_manager.output_format or "WAV").strip().upper()
+
+    if not force_rerun:
+        cached_files = store.lookup(input_path, resolved_model, single_stem, fmt_key)
+        if cached_files:
+            logger.info("缓存命中，跳过推理: %s", input_path)
+            return resolved_model, cached_files, True
+
+    bucket_dir = store.prepare_bucket_dir(
+        input_path,
+        resolved_model,
+        single_stem,
+        fmt_key,
+        force_rerun,
+    )
+    resolved_name, output_files = model_manager.separate(
+        input_path,
+        bucket_dir,
+        target_model,
+        single_stem,
+        allow_download=allow_download,
+    )
+    store.store(input_path, resolved_name, single_stem, fmt_key, output_files)
+    return resolved_name, output_files, False
+
+
 class JobManager:
     """In-memory async job queue for non-blocking GUI separation."""
 
@@ -1019,6 +1362,8 @@ class JobManager:
         model_name: str,
         single_stem: Optional[str],
         allow_download: bool = False,
+        use_cache: bool = False,
+        force_rerun: bool = False,
     ) -> str:
         """Create a 12-char job_id and run separation in a background thread."""
         job_id = uuid.uuid4().hex[:12]
@@ -1030,12 +1375,22 @@ class JobManager:
                 "started_at": None,
                 "elapsed_sec": 0.0,
                 "output_files": [],
+                "cache_hit": False,
                 "error": "",
             }
 
         worker = threading.Thread(
             target=self._run_job,
-            args=(job_id, input_path, output_dir, model_name, single_stem, allow_download),
+            args=(
+                job_id,
+                input_path,
+                output_dir,
+                model_name,
+                single_stem,
+                allow_download,
+                use_cache,
+                force_rerun,
+            ),
             daemon=True,
         )
         worker.start()
@@ -1049,6 +1404,8 @@ class JobManager:
         model_name: str,
         single_stem: Optional[str],
         allow_download: bool,
+        use_cache: bool = False,
+        force_rerun: bool = False,
     ) -> None:
         started_at = time.monotonic()
         with self._lock:
@@ -1059,12 +1416,17 @@ class JobManager:
             job["started_at"] = started_at
 
         try:
-            resolved_model, output_files = self._model_manager.separate(
+            cache_store = SourceCacheStore(output_dir) if use_cache else None
+            resolved_model, output_files, cache_hit = run_separation_with_cache(
+                self._model_manager,
+                cache_store,
                 input_path,
                 output_dir,
                 model_name,
                 single_stem,
                 allow_download=allow_download,
+                use_cache=use_cache,
+                force_rerun=force_rerun,
             )
             elapsed = round(time.monotonic() - started_at, 2)
             with self._lock:
@@ -1074,6 +1436,7 @@ class JobManager:
                     job["model_name"] = resolved_model
                     job["elapsed_sec"] = elapsed
                     job["output_files"] = output_files
+                    job["cache_hit"] = cache_hit
                     job["error"] = ""
                     self._record_completed_locked(job_id)
         except Exception as exc:
@@ -1109,6 +1472,7 @@ class JobManager:
                 "model_name": job["model_name"],
                 "elapsed_sec": elapsed,
                 "output_files": list(job["output_files"]),
+                "cache_hit": bool(job.get("cache_hit", False)),
                 "error": job["error"],
             }
 
@@ -1124,6 +1488,8 @@ class SeparateRequest(BaseModel):
         default=False,
         description="是否允许分离中途自动下载缺失模型（默认 False，防止阻塞）",
     )
+    use_cache: bool = Field(default=False, description="是否启用工程内源文件去重缓存")
+    force_rerun: bool = Field(default=False, description="启用缓存时是否忽略已有缓存强制重新推理")
 
 
 class PresetSaveRequest(BaseModel):
@@ -1292,13 +1658,17 @@ def create_app(
         abs_input, abs_output_dir, target_model = validate_separation_request(req)
 
         try:
-            resolved_model, output_files = await asyncio.to_thread(
-                model_manager.separate,
+            resolved_model, output_files, cache_hit = await asyncio.to_thread(
+                run_separation_with_cache,
+                model_manager,
+                None,
                 abs_input,
                 abs_output_dir,
                 target_model,
                 req.single_stem,
                 req.allow_download,
+                req.use_cache,
+                req.force_rerun,
             )
         except DependencyMissingError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -1312,6 +1682,7 @@ def create_app(
             "status": "ok",
             "model_name": resolved_model,
             "output_files": output_files,
+            "cache_hit": cache_hit,
         }
 
     async def handle_get_config() -> dict[str, Any]:
@@ -1447,6 +1818,8 @@ def create_app(
             target_model,
             req.single_stem,
             allow_download=req.allow_download,
+            use_cache=req.use_cache,
+            force_rerun=req.force_rerun,
         )
         return {"status": "queued", "job_id": job_id}
 

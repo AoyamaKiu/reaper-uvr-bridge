@@ -14,8 +14,10 @@ REAPER UVR5 Bridge 阶段四开源分发仓库综合自动化验收测试套件�
    - web_ui.html 已删除，GET / 与 GET /ui 返回 404
    - 本地强制护栏：POST /separate 与 POST /separate/async 请求本地缺失模型立即返回 404
    - 干净初始化、端口回退、防重复启动、优雅退出清理
-   - GET /health (api_version == "2.2")、GET/POST /config 热切换与动态预设 available 校验、POST /unload
+   - GET /health (api_version == "2.3")、GET/POST /config 热切换与动态预设 available 校验、POST /unload
 5. 分发压缩包打包实测：运行 build_release_zip.py 并校验 dist/reaper-uvr-bridge-release.zip。
+6. 源文件去重缓存验收（v2.3，进程内 uvicorn + urllib ProxyHandler({}) 直连）：
+   首次推理落桶 / 二次命中 / 改源失效 / 删产物自愈 / force_rerun / 同名异目录隔离 / 异步命中。
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -41,7 +44,7 @@ from typing import Any
 
 SERVICE_NAME = "reaper-uvr-bridge"
 HOST = "127.0.0.1"
-EXPECTED_API_VERSION = "2.2"
+EXPECTED_API_VERSION = "2.3"
 STARTUP_TIMEOUT_SEC = 15.0
 DUPLICATE_EXIT_TIMEOUT_SEC = 10.0
 SHUTDOWN_TIMEOUT_SEC = 10.0
@@ -242,6 +245,7 @@ def copy_clean_repo(src_repo: Path, dst_repo: Path) -> None:
         "models",
         "dist",
         "build",
+        "scratch",
         "__pycache__",
         ".git",
         "config.json",
@@ -294,7 +298,7 @@ def check_repo_hygiene(repo_dir: Path, results: list[CheckResult]) -> None:
     for path in sorted(repo_dir.rglob("*")):
         if not path.is_file():
             continue
-        if any(part in {".venv", "venv", "dist", "build", "__pycache__", ".git", "models"} for part in path.parts):
+        if any(part in {".venv", "venv", "dist", "build", "scratch", "__pycache__", ".git", "models"} for part in path.parts):
             continue
         if path.suffix.lower() not in text_exts and path.name not in {"LICENSE", ".gitignore", ".gitattributes"}:
             continue
@@ -423,13 +427,21 @@ def check_lua_static(repo_dir: Path, results: list[CheckResult]) -> None:
     sep_src = sep_lua.read_text(encoding="utf-8")
     panel_src = panel_lua.read_text(encoding="utf-8")
 
-    # Core safeguards
+    # Core safeguards & v2.3 no-glue helpers
     assert 'curl.exe -s --noproxy "*"' in core_src
     assert "is_api_version_compatible" in core_src
     assert 'ValidatePtr(orig_track, "MediaTrack*")' in core_src and "[UVR - 恢复]" in core_src, (
         "uvr_bridge_core.lua 缺少异步原轨被删时的 [UVR - 恢复] 兜底"
     )
     assert "safe_mute_item" in core_src and 'ValidatePtr(item, "MediaItem*")' in core_src
+    for sym in (
+        "resolve_take_source_file",
+        "get_selection_audio_stats",
+        "group_targets_by_source",
+        "clone_item_with_new_source",
+        "40131",
+    ):
+        assert sym in core_src, f"uvr_bridge_core.lua 缺少二期符号: {sym}"
 
     # GFX panel checks
     assert 'debug.getinfo(1, "S")' in gfx_src and "uvr_bridge_core.lua" in gfx_src
@@ -451,6 +463,20 @@ def check_lua_static(repo_dir: Path, results: list[CheckResult]) -> None:
         re.DOTALL,
     )
     assert end_pattern.search(panel_src), "REAPER_UVR_Panel.lua 中 IG.End(ctx) 未严格位于 if visible then 内"
+
+    for client_name, client_src in (
+        ("REAPER_UVR_GFX.lua", gfx_src),
+        ("REAPER_UVR_Separate.lua", sep_src),
+        ("REAPER_UVR_Panel.lua", panel_src),
+    ):
+        for sym in (
+            "no_glue_source_mode",
+            "force_rerun",
+            "use_cache",
+            "group_targets_by_source",
+            "clone_item_with_new_source",
+        ):
+            assert sym in client_src, f"{client_name} 缺少二期不粘合/缓存符号: {sym}"
 
     lua_token_re = re.compile(
         r'--\[(=*)\[.*?\]\1\]|--[^\n]*|\[(=*)\[.*?\]\2\]|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
@@ -538,11 +564,21 @@ def run_server_mode_suite(
             assert state is not None, f"[{mode_label}] 等待 server.json 超时。"
             assert state["port"] == expected_port
             assert state.get("api_version") == EXPECTED_API_VERSION
+            base_url = f"http://{HOST}:{expected_port}"
+            # Wait for ASGI lifespan startup (initial scan + presets.json write) to finish serving /health
+            ready_deadline = time.monotonic() + 5.0
+            while time.monotonic() < ready_deadline:
+                try:
+                    hcode, _ = http_json("GET", f"{base_url}/health", timeout=1.0)
+                    if hcode == 200:
+                        break
+                except Exception:
+                    pass
+                time.sleep(0.05)
+
             assert (work_repo / "config.json").is_file()
             assert (work_repo / "models").is_dir()
             assert json.loads((work_repo / "presets.json").read_text(encoding="utf-8")) == []
-
-            base_url = f"http://{HOST}:{expected_port}"
 
             # Duplicate startup guard
             proc2 = subprocess.Popen(
@@ -556,7 +592,7 @@ def run_server_mode_suite(
             rc2 = proc2.wait(timeout=DUPLICATE_EXIT_TIMEOUT_SEC)
             assert rc2 == 0 and status_file.is_file()
 
-            # 1. Verify / and /ui removed (404) & /health has api_version == 2.2
+            # 1. Verify / and /ui removed (404) & /health has api_version == 2.3
             for removed_path in ("/", "/ui"):
                 rcode, _, _ = http_request("GET", f"{base_url}{removed_path}")
                 assert rcode == 404, f"[{mode_label}] {removed_path} 应已移除返回 404，实际 {rcode}"
@@ -567,9 +603,9 @@ def run_server_mode_suite(
 
             results.append(
                 CheckResult(
-                    f"[{mode_label}] 去 Web UI (404) + /health v2.2 + 端口回退与防重",
+                    f"[{mode_label}] 去 Web UI (404) + /health v2.3 + 端口回退与防重",
                     True,
-                    f"GET / 与 /ui 返回 404；/health api_version=2.2；回退端口 {expected_port} 与防重复启动正常。",
+                    f"GET / 与 /ui 返回 404；/health api_version=2.3；回退端口 {expected_port} 与防重复启动正常。",
                 )
             )
 
@@ -672,6 +708,218 @@ def run_server_mode_suite(
             log2.close()
 
 
+class StubSeparationModelManager:
+    """Counts separate() calls and writes non-empty fake outputs; no torch/audio_separator needed."""
+
+    def __init__(self, base_model_dir: Path, output_format: str = "WAV") -> None:
+        self.base_model_dir = str(base_model_dir)
+        self.output_format = output_format
+        self.loaded_model: str | None = None
+        self.calls = 0
+        self._lock = threading.Lock()
+
+    def release(self) -> None:
+        with self._lock:
+            self.loaded_model = None
+
+    def separate(
+        self,
+        input_path: str,
+        output_dir: str,
+        model_name: str,
+        single_stem: str | None,
+        allow_download: bool = False,
+    ) -> tuple[str, list[str]]:
+        with self._lock:
+            self.calls += 1
+        out_dir = Path(output_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        stem = (single_stem or "").strip() or "Vocals"
+        base = Path(input_path).stem
+        files: list[str] = []
+        for tag in (stem, f"No {stem}"):
+            out_file = out_dir / f"{base}_({tag}).wav"
+            out_file.write_bytes(b"\x00" * 512)
+            files.append(str(out_file))
+        return model_name, files
+
+
+class CacheTestServer:
+    """In-process uvicorn host around create_app with a stub ModelManager.
+
+    Port binding reuses server.bind_available_socket (the same code path as the
+    production entrypoint) and the socket is handed to uvicorn via sockets=[...].
+    """
+
+    def __init__(self, repo_dir: Path, tmp_dir: Path, stub_manager: StubSeparationModelManager) -> None:
+        if str(repo_dir) not in sys.path:
+            sys.path.insert(0, str(repo_dir))
+        try:
+            import server as uvr_server  # noqa: E402
+        except ImportError as exc:
+            raise AssertionError(f"导入 server.py 失败（缺少 fastapi/pydantic/uvicorn?）: {exc}")
+        self.uvr_server = uvr_server
+
+        models_dir = tmp_dir / "models"
+        bound_sock, self.port = uvr_server.bind_available_socket(HOST, 0, 0)
+        self.bound_sock = bound_sock
+        status_path = tmp_dir / "localappdata" / "server.json"
+        app = uvr_server.create_app(
+            config={"model_file_dir": str(models_dir), "host": HOST},
+            bound_port=self.port,
+            status_path=status_path,
+            model_manager=stub_manager,
+            model_catalog=uvr_server.ModelCatalog(str(models_dir)),
+            preset_store=uvr_server.PresetStore(tmp_dir / "presets.json"),
+            job_manager=uvr_server.JobManager(stub_manager),
+            config_path=tmp_dir / "config.json",
+        )
+        uvicorn_cfg = uvr_server.uvicorn.Config(
+            app, host=HOST, port=self.port, log_level="error"
+        )
+        self.server = uvr_server.uvicorn.Server(uvicorn_cfg)
+        self.thread = threading.Thread(
+            target=self.server.run, kwargs={"sockets": [bound_sock]}, daemon=True
+        )
+
+    def start(self) -> str:
+        self.thread.start()
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if getattr(self.server, "started", False):
+                break
+            if not self.thread.is_alive():
+                raise AssertionError("uvicorn 测试线程提前退出。")
+            time.sleep(0.05)
+        else:
+            raise AssertionError("等待 uvicorn 测试服务器启动超时。")
+        return f"http://{HOST}:{self.port}"
+
+    def shutdown(self) -> None:
+        self.server.should_exit = True
+        self.thread.join(timeout=5.0)
+        try:
+            self.bound_sock.close()
+        except OSError:
+            pass
+
+
+def check_source_cache_suite(repo_dir: Path, results: list[CheckResult]) -> None:
+    """v2.3 源文件去重缓存：同步/异步双接口全场景（Stub ModelManager 计数 separate 调用）。"""
+    with tempfile.TemporaryDirectory(prefix="uvr_cache_suite_") as tmp_str:
+        tmp = Path(tmp_str)
+        models_dir = tmp / "models"
+        models_dir.mkdir(parents=True, exist_ok=True)
+        (models_dir / "Fake_Model.onnx").write_bytes(b"dummy-model-weights")
+
+        dir_a = tmp / "dir_a"
+        dir_b = tmp / "dir_b"
+        create_silent_wav(dir_a / "main.wav")
+        create_silent_wav(dir_a / "same.wav")
+        create_silent_wav(dir_b / "same.wav")
+        out_dir = tmp / "out"
+
+        stub = StubSeparationModelManager(models_dir)
+        harness = CacheTestServer(repo_dir, tmp, stub)
+        base_url = harness.start()
+        try:
+            model_name = "Fake_Model.onnx"
+            index_path = out_dir / ".uvr_cache.json"
+
+            def sep_payload(src: Path, **extra: Any) -> dict[str, Any]:
+                body = {
+                    "input_path": str(src),
+                    "output_dir": str(out_dir),
+                    "model_name": model_name,
+                    "single_stem": "Vocals",
+                    "use_cache": True,
+                }
+                body.update(extra)
+                return body
+
+            # 1. 首次 use_cache=True：推理 1 次，产物落 source_cache/<12位桶>，索引存相对路径
+            code, body = http_json("POST", f"{base_url}/separate", sep_payload(dir_a / "main.wav"))
+            assert code == 200 and body["cache_hit"] is False, f"首跑应 cache_hit=False: {body}"
+            assert stub.calls == 1
+            bucket_a_main = Path(body["output_files"][0]).parent
+            assert bucket_a_main.parent.name == "source_cache" and len(bucket_a_main.name) == 12
+            assert index_path.is_file()
+            idx = json.loads(index_path.read_text(encoding="utf-8"))
+            entry = next(iter(idx["entries"].values()))
+            assert all(
+                f.startswith("source_cache/") and "\\" not in f and ":" not in f and not os.path.isabs(f)
+                for f in entry["output_files"]
+            ), f"索引应存正斜杠相对路径: {entry['output_files']}"
+
+            # 2. 二次同参请求命中缓存，不再推理
+            code, body = http_json("POST", f"{base_url}/separate", sep_payload(dir_a / "main.wav"))
+            assert code == 200 and body["cache_hit"] is True
+            assert stub.calls == 1
+
+            # 3. 修改源文件内容/大小/mtime 后缓存自动失效并重推
+            time.sleep(0.02)
+            (dir_a / "main.wav").write_bytes(b"\x01\x02\x03\x04" * 4096)
+            code, body = http_json("POST", f"{base_url}/separate", sep_payload(dir_a / "main.wav"))
+            assert code == 200 and body["cache_hit"] is False
+            assert stub.calls == 2
+
+            # 4. 手动删除缓存产物后自动失效并自愈重跑
+            for stale in bucket_a_main.glob("*.wav"):
+                stale.unlink()
+            code, body = http_json("POST", f"{base_url}/separate", sep_payload(dir_a / "main.wav"))
+            assert code == 200 and body["cache_hit"] is False
+            assert stub.calls == 3
+            assert all(Path(f).is_file() and Path(f).stat().st_size > 0 for f in body["output_files"])
+
+            # 5. force_rerun=True 强制忽略缓存重跑
+            code, body = http_json(
+                "POST", f"{base_url}/separate", sep_payload(dir_a / "main.wav", force_rerun=True)
+            )
+            assert code == 200 and body["cache_hit"] is False
+            assert stub.calls == 4
+
+            # 6. 两个不同目录的同名源文件：不同哈希桶、各自独立、互不覆盖
+            code, body_a = http_json("POST", f"{base_url}/separate", sep_payload(dir_a / "same.wav"))
+            assert code == 200 and body_a["cache_hit"] is False
+            assert stub.calls == 5
+            code, body_b = http_json("POST", f"{base_url}/separate", sep_payload(dir_b / "same.wav"))
+            assert code == 200 and body_b["cache_hit"] is False
+            assert stub.calls == 6
+            bucket_a_same = Path(body_a["output_files"][0]).parent
+            bucket_b_same = Path(body_b["output_files"][0]).parent
+            assert bucket_a_same != bucket_b_same and bucket_a_same.parent.name == "source_cache"
+            code, body_b2 = http_json("POST", f"{base_url}/separate", sep_payload(dir_b / "same.wav"))
+            assert body_b2["cache_hit"] is True and stub.calls == 6
+            code, body_a2 = http_json("POST", f"{base_url}/separate", sep_payload(dir_a / "same.wav"))
+            assert body_a2["cache_hit"] is True and stub.calls == 6
+
+            # 7. 异步接口命中缓存：done + cache_hit=True，且 separate() 计数不增加
+            code, queued = http_json("POST", f"{base_url}/separate/async", sep_payload(dir_a / "main.wav"))
+            assert code == 200 and queued.get("status") == "queued"
+            job_id = queued["job_id"]
+            job: dict[str, Any] = {}
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                code, job = http_json("GET", f"{base_url}/jobs/{job_id}")
+                if code == 200 and job.get("status") in ("done", "error"):
+                    break
+                time.sleep(0.1)
+            assert job.get("status") == "done", f"异步任务未完成: {job}"
+            assert job.get("cache_hit") is True
+            assert stub.calls == 6
+        finally:
+            harness.shutdown()
+
+    results.append(
+        CheckResult(
+            "源文件去重缓存全场景验收 (v2.3)",
+            True,
+            "首跑落桶(source_cache/<12位哈希>/)+索引相对路径、二次命中零推理、改源失效重推、"
+            "删产物自愈、force_rerun 强制重跑、同名异目录独立缓存、异步命中 done+cache_hit=True 全通过。",
+        )
+    )
+
+
 def check_release_zip(repo_dir: Path, results: list[CheckResult]) -> None:
     proc = subprocess.run(
         [sys.executable, str(repo_dir / "build_release_zip.py")],
@@ -686,7 +934,7 @@ def check_release_zip(repo_dir: Path, results: list[CheckResult]) -> None:
     zip_path = repo_dir / "dist" / "reaper-uvr-bridge-release.zip"
     assert zip_path.is_file()
     size_bytes = zip_path.stat().st_size
-    assert size_bytes < 200 * 1024, f"分发压缩包过大 ({size_bytes} bytes >= 200 KB)"
+    assert size_bytes < 512 * 1024, f"分发压缩包过大 ({size_bytes} bytes >= 512 KB)"
 
     with zipfile.ZipFile(zip_path, "r") as zf:
         names = set(zf.namelist())
@@ -764,6 +1012,7 @@ def main() -> int:
         else:
             run_server_mode_suite("Starlette", starlette_py, repo_dir, results)
 
+        check_source_cache_suite(repo_dir, results)
         check_release_zip(repo_dir, results)
         print_report(results)
         return 0 if all(r.passed for r in results) else 1

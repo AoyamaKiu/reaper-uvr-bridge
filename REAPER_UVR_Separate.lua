@@ -31,6 +31,8 @@ local CONFIG = {
     mute_original        = nil,             -- 非 nil 时覆盖静音原 Item 开关（true / false）
     output_subdir        = "UVR_Processed", -- 在工程媒体目录下创建的输出子目录
     timeout_ms           = 600000,          -- 单次推理最大等待时间（毫秒，默认 10 分钟）
+    no_glue_source_mode  = false,           -- true=不使用粘合，直读源文件去重降噪并克隆原 Item 全部属性
+    force_rerun          = false,           -- 仅 no_glue_source_mode=true 时生效：true=忽略工程内已有缓存强制重跑
 }
 
 local UNDO_TITLE = "UVR Separate (Insert on New Track)"
@@ -66,6 +68,113 @@ end
 
 local core = load_core_module()
 if not core then return end
+
+-- ============================================================ 直读源文件模式（不使用粘合，按源文件去重）
+local function run_no_glue_mode(targets, effective_model, effective_stem, effective_mute,
+                                endpoint, output_dir, proj_path, skipped_midi)
+    -- 1. 按源文件去重分组（缺失源文件直接报错退出，不开启 Undo 块）
+    local groups, group_err = core.group_targets_by_source(targets)
+    if not groups then
+        R.ShowMessageBox(tostring(group_err or "源文件分组失败"), "UVR 音频分离失败", 0)
+        return
+    end
+
+    -- 2. 开启 Undo 块执行
+    local saved_state    = core.save_selection_state()
+    local dest_cache     = {}
+    local insert_offsets = {}
+    local created_items  = 0
+    local used_model     = effective_model
+    local cache_hits     = 0
+    local max_sec        = math.max(10, math.ceil((CONFIG.timeout_ms or 600000) / 1000))
+
+    R.Undo_BeginBlock()
+    R.PreventUIRefresh(1)
+
+    local ok, err = xpcall(function()
+        for gi, grp in ipairs(groups) do
+            local payload = {
+                input_path     = grp.source_path,
+                output_dir     = output_dir,
+                model_name     = effective_model,
+                single_stem    = effective_stem,
+                use_cache      = true,
+                force_rerun    = (CONFIG.force_rerun == true),
+                allow_download = false,
+            }
+            local resp, req_err = core.http_post_json(
+                endpoint.host, endpoint.port, "/separate", payload, max_sec, proj_path
+            )
+            if not resp then
+                error(string.format("源文件 [%d/%d] %s：调用 /separate 失败（%s）",
+                    gi, #groups, grp.source_path, tostring(req_err or "响应无效")))
+            end
+            if resp.status ~= "ok" then
+                error(string.format("源文件 [%d/%d] %s：推理失败，服务端返回状态 %s",
+                    gi, #groups, grp.source_path, tostring(resp.status)))
+            end
+            if type(resp.output_files) ~= "table" or #resp.output_files == 0 then
+                error(string.format("源文件 [%d/%d] %s：推理成功但未返回任何输出文件",
+                    gi, #groups, grp.source_path))
+            end
+            if resp.model_name and resp.model_name ~= "" then
+                used_model = resp.model_name
+            end
+
+            grp.output_files = resp.output_files
+            if resp.cache_hit == true or resp.from_cache == true then
+                grp.cache_hit = true
+                cache_hits = cache_hits + 1
+            end
+
+            local out_files = grp.output_files
+            local is_multi_stem = (#out_files > 1)
+
+            for ti, snap in ipairs(grp.items) do
+                for s_idx, out_path in ipairs(out_files) do
+                    local stem_label = core.extract_stem_label(out_path, s_idx, #out_files)
+                    local dest_tr = core.get_or_create_uvr_track(
+                        dest_cache, insert_offsets,
+                        snap.track, snap.tr_name, snap.tr_num,
+                        stem_label, is_multi_stem,
+                        true, ti
+                    )
+                    core.clone_item_with_new_source(dest_tr, snap, out_path)
+                    created_items = created_items + 1
+                end
+                if effective_mute then
+                    core.safe_mute_item(snap.item)
+                end
+            end
+        end
+
+        core.build_peaks()
+    end, debug.traceback)
+
+    core.cleanup_temp_files()
+    core.restore_selection_state(saved_state)
+
+    R.PreventUIRefresh(-1)
+    R.UpdateArrange()
+    R.TrackList_AdjustWindows(false)
+    R.Undo_EndBlock(UNDO_TITLE, -1)
+
+    if not ok then
+        R.ShowMessageBox("UVR 分离处理失败：\n\n" .. tostring(err), "UVR 音频分离失败", 0)
+        return
+    end
+
+    local summary = {
+        string.format("UVR 分离完成 | 模式：直读源文件（去重 %d 个源文件，缓存命中 %d 个）",
+            #groups, cache_hits),
+        string.format("模型：%s | 新建 Item：%d 个", tostring(used_model), created_items),
+        "输出目录：" .. output_dir,
+    }
+    if skipped_midi > 0 then
+        summary[#summary + 1] = string.format("已跳过 %d 个 MIDI Item", skipped_midi)
+    end
+    R.ShowConsoleMsg(table.concat(summary, "\n") .. "\n\n")
+end
 
 -- ============================================================ 主流程
 local function main()
@@ -155,6 +264,15 @@ local function main()
             and "选中的均为 MIDI Item，请选择包含音频的 Media Item。"
             or "选中的 Item 中没有包含有效激活 Take 的音频片段。"
         R.ShowMessageBox(msg, "UVR 音频分离", 0)
+        return
+    end
+
+    -- 3.5 直读源文件模式：不使用粘合，按唯一源文件去重处理
+    if CONFIG.no_glue_source_mode == true then
+        run_no_glue_mode(
+            targets, effective_model, effective_stem, effective_mute,
+            endpoint, output_dir, proj_path, skipped_midi
+        )
         return
     end
 

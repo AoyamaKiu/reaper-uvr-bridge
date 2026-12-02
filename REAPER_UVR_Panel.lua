@@ -158,6 +158,10 @@ local state = {
     mute_original        = false,
     merge_same_track     = true,
 
+    -- 不粘合（直读源文件）模式
+    no_glue_source_mode  = false,
+    force_rerun          = false,
+
     preset_name_input    = "",
 
     status_msg           = "",
@@ -168,6 +172,8 @@ local state = {
     sel_audio_count      = 0,
     sel_midi_count       = 0,
     sel_total_dur        = 0,
+    sel_unique_sources   = 0,
+    sel_missing_sources  = 0,
 
     -- 非阻塞任务状态机
     job = {
@@ -178,6 +184,10 @@ local state = {
         single_stem    = "",
         mute_original  = false,
         merge_same     = true,
+        no_glue_mode   = false,
+        force_rerun    = false,
+        cache_hits     = 0,
+        source_groups  = {},
         tasks          = {},
         glue_records   = {},
         current_idx    = 0,
@@ -206,6 +216,8 @@ local function load_ext_state()
     end
     state.mute_original    = (get_ext("mute_original", "0") == "1")
     state.merge_same_track = (get_ext("merge_same_track", "1") ~= "0")
+    state.no_glue_source_mode = (get_ext("no_glue_source_mode", "0") == "1")
+    state.force_rerun         = (get_ext("force_rerun", "0") == "1")
 end
 
 local function save_ext_state()
@@ -215,6 +227,8 @@ local function save_ext_state()
     R.SetExtState(EXT_SECTION, "single_stem", state.custom_stem_mode and (state.custom_stem_text or "") or (state.single_stem or ""), true)
     R.SetExtState(EXT_SECTION, "mute_original", state.mute_original and "1" or "0", true)
     R.SetExtState(EXT_SECTION, "merge_same_track", state.merge_same_track and "1" or "0", true)
+    R.SetExtState(EXT_SECTION, "no_glue_source_mode", state.no_glue_source_mode and "1" or "0", true)
+    R.SetExtState(EXT_SECTION, "force_rerun", state.force_rerun and "1" or "0", true)
 end
 
 -- ============================================================ 模型 / 音轨 / 预设辅助
@@ -519,6 +533,9 @@ local function cleanup_active_job_artifacts()
     core.cleanup_glue_artifacts(state.job.glue_records)
     state.job.glue_records = {}
     state.job.tasks = {}
+    state.job.source_groups = {}
+    state.job.cache_hits = 0
+    state.job.no_glue_mode = false
     state.job.active_job_id = nil
     state.job.current_idx = 0
     state.job.phase = "idle"
@@ -554,6 +571,37 @@ local function start_separation_job()
             or "请先选中至少一个有效音频 Item。"
         return
     end
+
+    -- 不粘合模式：直接分组去重源文件，不做任何 Glue 操作
+    if state.no_glue_source_mode == true then
+        local groups, grp_err = core.group_targets_by_source(targets)
+        if not groups then
+            state.error_msg = grp_err or "按源文件分组失败"
+            return
+        end
+
+        state.job.phase          = "submitting"
+        state.job.proj_path      = proj_path
+        state.job.output_dir     = output_dir
+        state.job.model_name     = state.selected_model or ""
+        state.job.single_stem    = get_effective_single_stem()
+        state.job.mute_original  = state.mute_original
+        state.job.merge_same     = state.merge_same_track
+        state.job.no_glue_mode   = true
+        state.job.force_rerun    = (state.force_rerun == true)
+        state.job.source_groups  = groups
+        state.job.tasks          = {}
+        state.job.glue_records   = {}
+        state.job.cache_hits     = 0
+        state.job.current_idx    = 1
+        state.job.active_job_id  = nil
+        state.job.current_status = "queued"
+        state.job.elapsed_sec    = 0
+        state.job.last_poll      = 0
+        return
+    end
+
+    state.job.no_glue_mode = false
 
     -- 1. 提取阶段：独立 Undo 块 + PreventUIRefresh，防止 Glue 残留孤立临时轨历史
     local saved_state = core.save_selection_state()
@@ -607,6 +655,10 @@ local function start_separation_job()
     state.job.single_stem    = get_effective_single_stem()
     state.job.mute_original  = state.mute_original
     state.job.merge_same     = state.merge_same_track
+    state.job.no_glue_mode   = false
+    state.job.force_rerun    = false
+    state.job.source_groups  = {}
+    state.job.cache_hits     = 0
     state.job.tasks          = tasks
     state.job.glue_records   = glue_records
     state.job.current_idx    = 1
@@ -618,15 +670,51 @@ end
 
 local function finish_all_jobs_insert_tracks()
     local j = state.job
+    -- 坑 1：先快照再清理，绝不在 cleanup_active_job_artifacts() 之后读取这些字段
+    local was_no_glue = (j.no_glue_mode == true)
+    local src_count = #(j.source_groups or {})
+    local hit_count = j.cache_hits or 0
     local dest_cache = {}
     local insert_offsets = {}
     local created_items = 0
     local used_model = j.model_name ~= "" and j.model_name or state.default_model
 
+    -- 不粘合模式：保存并保护选区（clone 内部多 Take 裁剪 40131 会改当前选中）
+    local saved_sel = was_no_glue and core.save_selection_state() or nil
+
     R.Undo_BeginBlock()
     R.PreventUIRefresh(1)
 
     local ok, err = xpcall(function()
+        if was_no_glue then
+            -- 坑 2：merge_same == false 时用独立递增序号 item_seq，而不是组索引
+            local item_seq = 0
+            for _, grp in ipairs(j.source_groups) do
+                local out_files = grp.output_files or {}
+                local is_multi_stem = (#out_files > 1)
+                for _, snap in ipairs(grp.items) do
+                    item_seq = item_seq + 1
+                    for s_idx, out_path in ipairs(out_files) do
+                        local stem_label = core.extract_stem_label(out_path, s_idx, #out_files)
+                        local dest_tr = core.get_or_create_uvr_track(
+                            dest_cache, insert_offsets,
+                            snap.track, snap.tr_name, snap.tr_num,
+                            stem_label, is_multi_stem,
+                            j.merge_same, item_seq
+                        )
+                        core.clone_item_with_new_source(dest_tr, snap, out_path)
+                        created_items = created_items + 1
+                    end
+                    if j.mute_original then
+                        core.safe_mute_item(snap.item)
+                    end
+                end
+            end
+
+            core.build_peaks()
+            return
+        end
+
         for idx, t in ipairs(j.tasks) do
             local out_files = t.output_files or {}
             local is_multi_stem = (#out_files > 1)
@@ -650,6 +738,9 @@ local function finish_all_jobs_insert_tracks()
         core.build_peaks()
     end, debug.traceback)
 
+    if saved_sel then
+        core.restore_selection_state(saved_sel)
+    end
     R.PreventUIRefresh(-1)
     R.UpdateArrange()
     R.TrackList_AdjustWindows(false)
@@ -665,7 +756,13 @@ local function finish_all_jobs_insert_tracks()
     if state.loaded_model ~= "" then
         used_model = state.loaded_model
     end
-    state.status_msg = string.format("完成！已新建 %d 个 Item（模型：%s）", created_items, tostring(used_model))
+    if was_no_glue then
+        state.status_msg = string.format(
+            "完成！已克隆新建 %d 个 Item（去重 %d 个源文件，缓存命中 %d 个，模型：%s）",
+            created_items, src_count, hit_count, tostring(used_model))
+    else
+        state.status_msg = string.format("完成！已新建 %d 个 Item（模型：%s）", created_items, tostring(used_model))
+    end
 end
 
 local function tick_async_job()
@@ -675,6 +772,39 @@ local function tick_async_job()
     local now = R.time_precise()
 
     if j.phase == "submitting" then
+        if j.no_glue_mode == true then
+            local grp = j.source_groups[j.current_idx]
+            if not grp then
+                finish_all_jobs_insert_tracks()
+                return
+            end
+
+            local payload = {
+                input_path     = grp.source_path,
+                output_dir     = j.output_dir,
+                model_name     = j.model_name,
+                single_stem    = j.single_stem,
+                use_cache      = true,
+                force_rerun    = (j.force_rerun == true),
+                allow_download = false,
+            }
+
+            local resp, err = core.http_post_json(state.host, state.port, "/separate/async", payload, 10, j.proj_path)
+            if not resp or not resp.job_id then
+                cleanup_active_job_artifacts()
+                state.error_msg = "提交推理任务失败: " .. tostring(err or "未返回 job_id")
+                return
+            end
+
+            grp.job_id       = resp.job_id
+            j.active_job_id  = resp.job_id
+            j.current_status = resp.status or "queued"
+            j.elapsed_sec    = 0
+            j.last_poll      = now
+            j.phase          = "polling"
+            return
+        end
+
         local t = j.tasks[j.current_idx]
         if not t then
             finish_all_jobs_insert_tracks()
@@ -727,6 +857,29 @@ local function tick_async_job()
         end
 
         if resp.status == "done" then
+            if j.no_glue_mode == true then
+                local grp = j.source_groups[j.current_idx]
+                if type(resp.output_files) ~= "table" or #resp.output_files == 0 then
+                    cleanup_active_job_artifacts()
+                    state.error_msg = "推理完成但服务端未返回任何输出文件"
+                    return
+                end
+                grp.output_files = resp.output_files
+                if resp.cache_hit == true then
+                    grp.cache_hit = true
+                    j.cache_hits = (j.cache_hits or 0) + 1
+                end
+                if j.current_idx < #j.source_groups then
+                    j.current_idx = j.current_idx + 1
+                    j.active_job_id = nil
+                    j.phase = "submitting"
+                else
+                    j.phase = "finishing"
+                    finish_all_jobs_insert_tracks()
+                end
+                return
+            end
+
             local t = j.tasks[j.current_idx]
             if type(resp.output_files) ~= "table" or #resp.output_files == 0 then
                 cleanup_active_job_artifacts()
@@ -758,25 +911,12 @@ local function update_selection_summary()
     end
     state.sel_proj_state_cnt = cnt
 
-    local sel_count = R.CountSelectedMediaItems(0)
-    local audio_cnt = 0
-    local midi_cnt  = 0
-    local total_dur = 0
-    for i = 0, sel_count - 1 do
-        local item = R.GetSelectedMediaItem(0, i)
-        local take = item and R.GetActiveTake(item)
-        if take then
-            if R.TakeIsMIDI(take) then
-                midi_cnt = midi_cnt + 1
-            else
-                audio_cnt = audio_cnt + 1
-                total_dur = total_dur + (R.GetMediaItemInfo_Value(item, "D_LENGTH") or 0)
-            end
-        end
-    end
-    state.sel_audio_count = audio_cnt
-    state.sel_midi_count  = midi_cnt
-    state.sel_total_dur   = total_dur
+    local stats = core.get_selection_audio_stats()
+    state.sel_audio_count     = stats.audio_count
+    state.sel_midi_count      = stats.midi_count
+    state.sel_total_dur       = stats.total_dur
+    state.sel_unique_sources  = stats.unique_source_count
+    state.sel_missing_sources = stats.missing_source_count
 end
 
 -- ============================================================ ImGui 绘制
@@ -1133,13 +1273,38 @@ local function draw_content()
         state.merge_same_track = new_merge
         save_ext_state()
     end
+    local ch_ng, new_ng = IG.Checkbox(ctx, "不使用粘合（直接处理源文件，保留原片段属性）", state.no_glue_source_mode)
+    if ch_ng then
+        state.no_glue_source_mode = new_ng
+        save_ext_state()
+    end
+    if state.no_glue_source_mode then
+        IG.Indent(ctx, 18)
+        local ch_fr, new_fr = IG.Checkbox(ctx, "忽略已有缓存，强制重新推理", state.force_rerun)
+        if ch_fr then
+            state.force_rerun = new_fr
+            save_ext_state()
+        end
+        IG.Unindent(ctx, 18)
+    end
     end_disabled(d_opts)
 
     IG.Separator(ctx)
 
     -- 5. 实时选中状态与非阻塞执行区
     update_selection_summary()
-    if state.sel_audio_count > 0 then
+    if state.no_glue_source_mode and state.sel_audio_count > 0 then
+        local sel_text = string.format("已选音频: %d 个（去重后 %d 个源文件）",
+            state.sel_audio_count, state.sel_unique_sources)
+        if state.sel_midi_count > 0 then
+            sel_text = sel_text .. string.format(" (忽略 %d 个 MIDI)", state.sel_midi_count)
+        end
+        IG.Text(ctx, sel_text)
+        if state.sel_missing_sources > 0 then
+            IG.SameLine(ctx)
+            IG.TextColored(ctx, 0xFBBF24FF, string.format("· %d 个源文件离线", state.sel_missing_sources))
+        end
+    elseif state.sel_audio_count > 0 then
         local sel_text = string.format("已选音频: %d 个 · 总时长 %s",
             state.sel_audio_count, core.format_duration(state.sel_total_dur))
         if state.sel_midi_count > 0 then
@@ -1155,7 +1320,18 @@ local function draw_content()
 
     local can_run = state.online and (state.sel_audio_count > 0) and ((state.selected_model or "") ~= "") and (not is_busy)
     local d_run = begin_disabled(not can_run)
-    local btn_label = is_busy and "正在推理中..." or "分离选中采样并新建轨道"
+    local btn_label
+    if is_busy then
+        local jb = state.job
+        if jb.no_glue_mode == true then
+            btn_label = string.format("处理源文件 (%d/%d) · %.1fs",
+                jb.current_idx, math.max(1, #jb.source_groups), jb.elapsed_sec or 0)
+        else
+            btn_label = "正在推理中..."
+        end
+    else
+        btn_label = "分离选中采样并新建轨道"
+    end
     if IG.Button(ctx, btn_label, math.max(120, avail_w), 34) then
         start_separation_job()
     end
@@ -1163,10 +1339,13 @@ local function draw_content()
 
     if is_busy then
         local j = state.job
-        local total = math.max(1, #j.tasks)
-        local prog_text = string.format("推理中 (%d/%d) · %.1fs (%s)",
+        local total = (j.no_glue_mode == true) and math.max(1, #j.source_groups) or math.max(1, #j.tasks)
+        local status_line = string.format("推理中 (%d/%d) · %.1fs (%s)",
             j.current_idx, total, j.elapsed_sec or 0, tostring(j.current_status or "running"))
-        IG.TextColored(ctx, 0x60A5FAFF, prog_text)
+        if (j.no_glue_mode == true) and (j.cache_hits or 0) > 0 then
+            status_line = status_line .. string.format("（缓存已命中 %d）", j.cache_hits)
+        end
+        IG.TextColored(ctx, 0x60A5FAFF, status_line)
         if IG.ProgressBar then
             local frac = math.min(1.0, math.max(0.0, (j.current_idx - 0.5) / total))
             IG.ProgressBar(ctx, frac, math.max(120, avail_w), 14, "")
