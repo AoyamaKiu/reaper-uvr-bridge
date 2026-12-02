@@ -1,0 +1,11 @@
+{
+  "model_file_dir": "./models",
+  "default_model": "",
+  "default_single_stem": "",
+  "default_mute_original": false,
+  "host": "127.0.0.1",
+  "start_port": 18700,
+  "max_port": 18800,
+  "output_format": "WAV",
+  "preload_on_startup": false
+}

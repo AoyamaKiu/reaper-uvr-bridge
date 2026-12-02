@@ -1,0 +1,21 @@
+# REAPER-UVR5 Bridge 服务端依赖清单
+#
+# 推荐通过 install.bat 一键创建 .venv 并安装，或手动执行：
+#   python -m venv .venv && .venv\Scripts\activate
+#   pip install -r requirements.txt
+#
+# GPU 加速说明（NVIDIA 显卡，如 8GB 显存级别显卡）：
+#   audio-separator[gpu] 会安装 onnxruntime-gpu 推理后端。
+#   若使用 VR / Demucs 等 PyTorch 模型，建议先按本机 CUDA 版本安装 PyTorch：
+#   https://pytorch.org/get-started/locally/
+#   例如 CUDA 12.4：
+#     pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu124
+#
+# CPU 回退说明（无独立显卡或仅测试连通性）：
+#   可将下方 audio-separator[gpu] 替换为 audio-separator[cpu]
+
+fastapi>=0.110.0
+uvicorn>=0.27.0
+pydantic>=2.0.0
+audio-separator[gpu]>=0.16.0
+audioread>=3.0.0
